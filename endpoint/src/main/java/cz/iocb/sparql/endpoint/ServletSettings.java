@@ -49,7 +49,8 @@ public final class ServletSettings implements Cloneable
     private Duration timeout = Duration.ofSeconds(1000);
 
     /**
-     * Longest time limit a request may ask for by the parameter {@code timeout}, which gives a number of seconds.
+     * Longest time limit a request may ask for by the parameter {@code timeout}, which gives a number of seconds (a
+     * request asking for more gets this one); zero for no bound, so that a request gets the time limit it asks for.
      */
     private Duration maxTimeout = Duration.ofSeconds(6000);
 
@@ -144,7 +145,7 @@ public final class ServletSettings implements Cloneable
 
 
     /**
-     * Longest time limit a request may ask for (the setting {@code max-timeout}).
+     * Longest time limit a request may ask for, zero for no bound (the setting {@code max-timeout}).
      *
      * @return longest time limit a request may ask for
      */
@@ -157,15 +158,15 @@ public final class ServletSettings implements Cloneable
     /**
      * Copy with the given longest time limit a request may ask for.
      *
-     * @param maxTimeout longest time limit a request may ask for
+     * @param maxTimeout longest time limit a request may ask for, zero for no bound
      * @return copy with the given time limit
      * @throws NullPointerException if the time is null
-     * @throws IllegalArgumentException if the time is not positive or longer than a {@code long} number of nanoseconds
+     * @throws IllegalArgumentException if the time is negative or longer than a {@code long} number of nanoseconds
      */
     public ServletSettings withMaxTimeout(Duration maxTimeout)
     {
         ServletSettings copy = copy();
-        copy.maxTimeout = checkDuration("max-timeout", maxTimeout, Duration.ofNanos(1));
+        copy.maxTimeout = checkDuration("max-timeout", maxTimeout, Duration.ZERO);
         return copy;
     }
 

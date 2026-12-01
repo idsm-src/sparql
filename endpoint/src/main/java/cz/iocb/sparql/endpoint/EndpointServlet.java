@@ -648,15 +648,15 @@ public class EndpointServlet extends HttpServlet
 
 
     /**
-     * Timeout in nanoseconds from the {@code timeout} parameter (seconds), clamped to the longest one the settings
-     * allow (see {@link ServletSettings#maxTimeout()}); the default of the settings when absent or invalid (see
-     * {@link ServletSettings#timeout()}).
+     * Timeout in nanoseconds from the {@code timeout} parameter (seconds, at least one), clamped to the longest one the
+     * settings allow, unless they bound it by nothing (see {@link ServletSettings#maxTimeout()}); the default of the
+     * settings when absent or invalid (see {@link ServletSettings#timeout()}).
      *
      * @param req the HTTP request
      * @return timeout in nanoseconds from the {@code timeout} parameter (seconds), clamped to the longest one allowed;
      *         the default when absent or invalid, 0 for none
      */
-    private long getTimeout(HttpServletRequest req)
+    long getTimeout(HttpServletRequest req)
     {
         String timeoutParameter = req.getParameter("timeout");
 
@@ -665,8 +665,10 @@ public class EndpointServlet extends HttpServlet
 
         try
         {
-            return Math.min(settings.maxTimeout().toNanos(),
-                    Math.max(1l, Integer.parseInt(timeoutParameter)) * 1000000000l);
+            long timeout = Math.max(1l, Integer.parseInt(timeoutParameter)) * 1000000000l;
+            long maxTimeout = settings.maxTimeout().toNanos();
+
+            return maxTimeout == 0 ? timeout : Math.min(maxTimeout, timeout);
         }
         catch(NumberFormatException e)
         {

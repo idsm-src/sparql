@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
@@ -20,7 +21,10 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import jakarta.servlet.ServletConfig;
+import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.Test;
+import cz.iocb.sparql.engine.config.SparqlDatabaseConfiguration;
+import cz.iocb.sparql.engine.request.Engine;
 
 
 
@@ -28,7 +32,8 @@ import org.junit.jupiter.api.Test;
  * The settings of the endpoint servlet: their defaults are the values the servlet used before they could be set, a copy
  * made by a {@code with} method differs from the original in its setting alone and leaves the original as it is, a
  * value out of the range of a setting is refused by a message naming the setting, a setting is set by its name to the
- * value a text gives, and the initial parameters of the servlet set the settings they name.
+ * value a text gives, the initial parameters of the servlet set the settings they name, and the time limit of a request
+ * is the default one or the one it asks for within the longest one, if the settings bound it.
  */
 public class ServletSettingsTest
 {
@@ -51,7 +56,7 @@ public class ServletSettingsTest
             new Setting("timeout", "10", s -> s.withTimeout(Duration.ofSeconds(10)), ServletSettings::timeout,
                     Duration.ofSeconds(10), s -> s.withTimeout(Duration.ofSeconds(-1))),
             new Setting("max-timeout", "2h", s -> s.withMaxTimeout(Duration.ofHours(2)), ServletSettings::maxTimeout,
-                    Duration.ofHours(2), s -> s.withMaxTimeout(Duration.ZERO)),
+                    Duration.ofHours(2), s -> s.withMaxTimeout(Duration.ofSeconds(-1))),
             new Setting("sql-query-size-limit", "134217728", s -> s.withSqlQuerySizeLimit(134217728),
                     ServletSettings::sqlQuerySizeLimit, 134217728, s -> s.withSqlQuerySizeLimit(-1)),
             new Setting("client-watch-interval", "100", s -> s.withClientWatchInterval(Duration.ofMillis(100)),
@@ -74,6 +79,23 @@ public class ServletSettingsTest
         return Arrays.stream(ServletSettings.class.getDeclaredMethods())
                 .filter(m -> Modifier.isPublic(m.getModifiers()) && !Modifier.isStatic(m.getModifiers()))
                 .filter(m -> m.getParameterCount() == 0 && m.getReturnType() != ServletSettings.class).toList();
+    }
+
+
+    /**
+     * Creates a request with the given parameter {@code timeout}.
+     *
+     * @param timeout the value of the parameter, or null for none
+     * @return the request
+     */
+    private static HttpServletRequest request(String timeout)
+    {
+        return (HttpServletRequest) Proxy.newProxyInstance(HttpServletRequest.class.getClassLoader(),
+                new Class<?>[] { HttpServletRequest.class }, (_, method, args) -> switch(method.getName())
+                {
+                    case "getParameter" -> "timeout".equals(args[0]) ? timeout : null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 
 
@@ -160,8 +182,9 @@ public class ServletSettingsTest
         assertThrows(NullPointerException.class, () -> ServletSettings.DEFAULT.withClientWatchInterval(null));
         assertThrows(NullPointerException.class, () -> ServletSettings.DEFAULT.withClientCheckInterval(null));
 
-        // no time limit, and the shortest time between two reads of the socket
+        // no time limit, no bound of the time limits asked for, and the shortest time between two reads of the socket
         assertEquals(Duration.ZERO, ServletSettings.DEFAULT.withTimeout(Duration.ZERO).timeout());
+        assertEquals(Duration.ZERO, ServletSettings.DEFAULT.withMaxTimeout(Duration.ZERO).maxTimeout());
         assertEquals(Duration.ofMillis(1),
                 ServletSettings.DEFAULT.withClientWatchInterval(Duration.ofMillis(1)).clientWatchInterval());
     }
@@ -223,5 +246,33 @@ public class ServletSettingsTest
                 () -> EndpointServlet.getSettings(config("resource", "sparql:example", "fetch-size", "-1")));
 
         assertTrue(e.getMessage().startsWith("fetch-size "), e.getMessage());
+    }
+
+
+    @Test
+    public void timeouts() throws SQLException
+    {
+        Engine engine = new Engine(new SparqlDatabaseConfiguration(null, null, null, false));
+
+        // a request asking for no time limit gets the default, one asking for a limit gets it, a second at least, but
+        // not more than the longest one
+        EndpointServlet servlet = new EndpointServlet(engine,
+                ServletSettings.DEFAULT.withTimeout(Duration.ofSeconds(100)).withMaxTimeout(Duration.ofSeconds(600)));
+
+        assertEquals(Duration.ofSeconds(100).toNanos(), servlet.getTimeout(request(null)));
+        assertEquals(Duration.ofSeconds(10).toNanos(), servlet.getTimeout(request("10")));
+        assertEquals(Duration.ofSeconds(1).toNanos(), servlet.getTimeout(request("0")));
+        assertEquals(Duration.ofSeconds(600).toNanos(), servlet.getTimeout(request("100000")));
+        assertEquals(Duration.ofSeconds(100).toNanos(), servlet.getTimeout(request("ten")));
+
+        // no time limit by default, and no bound of the time limits asked for
+        EndpointServlet unbound = new EndpointServlet(engine,
+                ServletSettings.DEFAULT.withTimeout(Duration.ZERO).withMaxTimeout(Duration.ZERO));
+
+        assertEquals(0, unbound.getTimeout(request(null)));
+        assertEquals(Duration.ofSeconds(100000).toNanos(), unbound.getTimeout(request("100000")));
+        assertEquals(Duration.ofSeconds(Integer.MAX_VALUE).toNanos(),
+                unbound.getTimeout(request(Integer.toString(Integer.MAX_VALUE))));
+        assertEquals(Duration.ofSeconds(1).toNanos(), unbound.getTimeout(request("0")));
     }
 }
