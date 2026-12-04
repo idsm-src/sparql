@@ -62,8 +62,13 @@ import cz.iocb.sparql.engine.translator.VariableBindings;
  * of a canonical declared class supplies its value in every valid lexical form, a numeric declared class takes the
  * value of every numeric XPath substitutes or promotes to its datatype and the class of the string literals takes the
  * string of a string literal of any kind (see {@link SqlExpressionIntercode#getValue}), and a parameter supplying no
- * value of its class gives no solution. A call of a deterministic procedure (see
- * {@link ProcedureDefinition#setDeterministic}) over the empty solution, which takes nothing from any context, is
+ * value of its class gives no solution. The function of a deterministic procedure (see
+ * {@link ProcedureDefinition#setDeterministic}) is called as a table of the query, joined laterally with the solutions
+ * of the child, so the database joins the solutions in any order, and where the function is an SQL function that is
+ * neither strict nor volatile, it takes the query of the function for a part of the statement and plans it with the
+ * rest (a condition served by an index, a scan read for its first rows only); the function of a procedure that is not
+ * deterministic is called in the list of the outputs, once for every solution of the child, as it is written. A call
+ * of a deterministic procedure over the empty solution, which takes nothing from any context, is
  * evaluated by a common table expression (see {@link Request#getCommonTableExpression}), so that the statement
  * evaluates it once even when it occurs several times, e.g. in every branch of a union a join above it was distributed
  * over, or in the pattern of an EXISTS evaluated for every current solution; PostgreSQL folds a common table expression
@@ -685,15 +690,33 @@ public final class SqlProcedureCall extends SqlIntercode
                 procedure.getSqlProcedure() : specialization.getSqlProcedure();
         List<SqlCode> arguments = specialization == null ? declared : specialization.getArguments(declared);
 
+        // a deterministic function is called as a table of the query, where the database may take the query of an SQL
+        // function for a part of the statement and plan it with the rest, joining the solutions in any order; one
+        // that is not deterministic is called in the list of the outputs, once for every solution, as it is written
+        boolean table = procedure.isDeterministic();
+
+        SqlBuilder call = new SqlBuilder();
+
+        call.append(function);
+        call.append(arguments.stream().collect(SqlCode.joining(", ", "(", ")")));
+        call.append(" AS \"");
+        call.append(resultVar);
+        call.append('"');
+
         SqlBuilder builder = new SqlBuilder();
 
         builder.append("SELECT ");
-        builder.append(function);
-        builder.append(arguments.stream().collect(SqlCode.joining(", ", "(", ")")));
 
-        builder.append(" AS \"");
-        builder.append(resultVar);
-        builder.append('"');
+        if(table)
+        {
+            builder.append("\"");
+            builder.append(resultVar);
+            builder.append('"');
+        }
+        else
+        {
+            builder.append(call.toCode());
+        }
 
         // a node standing for the parameters or the results is held by the values passed to the parameters as declared,
         // whatever the specialisation of the call is
@@ -715,10 +738,24 @@ public final class SqlProcedureCall extends SqlIntercode
             builder.append(child.translate(request, scope));
             builder.append(" ) AS ");
             builder.appendAlias(scope.getInputTable());
-
-            if(!tested.isEmpty())
-                builder.append(" WHERE ").append(tested.stream().collect(SqlCode.joining(" AND ")));
         }
+
+        if(table)
+        {
+            builder.append(child.equals(SqlEmptySolution.get()) ? " FROM " : " CROSS JOIN LATERAL ");
+            builder.append(call.toCode());
+
+            // the alias names the row of a function that returns rows, and the column of one that returns values
+            if(procedure.getResults().stream().anyMatch(r -> r.getMappings().containsValue(null)))
+            {
+                builder.append("(\"");
+                builder.append(resultVar);
+                builder.append("\")");
+            }
+        }
+
+        if(!child.equals(SqlEmptySolution.get()) && !tested.isEmpty())
+            builder.append(" WHERE ").append(tested.stream().collect(SqlCode.joining(" AND ")));
 
         return builder.toCode();
     }
