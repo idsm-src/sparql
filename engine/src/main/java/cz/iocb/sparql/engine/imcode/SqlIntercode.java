@@ -1947,7 +1947,10 @@ public abstract class SqlIntercode extends SqlBaseClass
      * SQL condition that the paired variable is compatible on both sides: unbound on either side, or equal values after
      * conversion to a common class. Null if the condition always holds, {@code (false)} if it never holds. When the
      * classes the variable takes in the whole join are given, a pair of classes meeting none of them is not compared,
-     * as no solution of the join holds such a value (see {@link #getJoinedClasses}).
+     * as no solution of the join holds such a value (see {@link #getJoinedClasses}). The pairs of classes are
+     * alternatives, which the database can neither hash nor merge two tables by, so where every pair to compare is a
+     * class that both sides hold in columns of the same types, the values are compared by a key of all the classes
+     * instead (see {@link #generateKeyCondition}).
      *
      * @param relations declarations which unrelated user IRI classes may overlap
      * @param pair the paired bindings of the variable
@@ -1971,6 +1974,10 @@ public abstract class SqlIntercode extends SqlBaseClass
 
         if(rightBinding.canBeNull())
             condition.add(rightBinding.getIsNull(rightTable));
+
+        // the conditions of the pairs of classes, and the classes among them that a key can compare
+        List<SqlCode> compared = new ArrayList<>();
+        List<ResourceClass> keyed = new ArrayList<>();
 
         for(ResourceClassPair pairedClass : pair.getClasses())
         {
@@ -2031,8 +2038,19 @@ public abstract class SqlIntercode extends SqlBaseClass
                 compare.add(SqlCode.TRUE);
 
             if(!compare.contains(SqlCode.FALSE))
-                condition.add(compare.stream().sorted().collect(SqlCode.joining(" AND ")));
+            {
+                compared.add(compare.stream().sorted().collect(SqlCode.joining(" AND ")));
+
+                if(leftClass.equals(rightClass) && isKeyed(leftClass, leftCols) && isKeyed(rightClass, rightCols))
+                    keyed.add(leftClass);
+            }
         }
+
+        if(!lookup && compared.size() > 1 && keyed.size() == compared.size() && keyed.stream()
+                .allMatch(c -> c.getSqlTypes().equals(keyed.get(0).getSqlTypes())))
+            condition.add(generateKeyCondition(leftBinding, rightBinding, leftTable, rightTable, keyed));
+        else
+            condition.addAll(compared);
 
         if(condition.isEmpty())
             condition.add(SqlCode.FALSE);
@@ -2041,6 +2059,87 @@ public abstract class SqlIntercode extends SqlBaseClass
             return null;
 
         return condition.stream().sorted().collect(SqlCode.joining(" OR ", "(", ")"));
+    }
+
+
+    /**
+     * True if the columns holding the values of a class can be a part of a key of the classes of a variable (see
+     * {@link #generateKeyCondition}): each of them is null exactly when the variable has no value of the class, which a
+     * constant and an optional column do not tell.
+     *
+     * @param resClass the resource class
+     * @param columns the columns holding the values of the class
+     * @return true if the columns can be a part of a key of the classes of a variable, false otherwise
+     */
+    private static boolean isKeyed(ResourceClass resClass, List<Column> columns)
+    {
+        return !columns.isEmpty() && IntStream.range(0, columns.size())
+                .allMatch(i -> !resClass.isOptionalColumn(i) && !(columns.get(i) instanceof ConstantColumn));
+    }
+
+
+    /**
+     * SQL condition that two sides have the same value of a variable that both hold in the given classes, each class in
+     * columns that are null exactly when the variable has no value of it (see {@link #isKeyed}), the columns of all the
+     * classes being of the same types. A value is of one class, so of the columns of the classes only those of one
+     * class are not null on a side, and the two sides have the same value when it is of the same class on both and its
+     * columns are identical. The disjunction of the comparisons of the classes says so, but the database joins two
+     * tables by a disjunction only by comparing every row of one with every row of the other, so the condition
+     * compares keys instead: the number of the class that has a value, and for each column the one column of the
+     * classes that is not null. These are equalities of expressions, each of one side, which the database can hash or
+     * merge the sides by. A side that has no value of any of the classes has no number, so it is equal to nothing, as
+     * in the disjunction.
+     *
+     * @param leftBinding the binding of the variable on the left side
+     * @param rightBinding the binding of the variable on the right side
+     * @param leftTable the left table
+     * @param rightTable the right table
+     * @param classes the classes to compare, at least two
+     * @return SQL condition that the two sides have the same value of the variable in one of the classes
+     */
+    private static SqlCode generateKeyCondition(VariableBinding leftBinding, VariableBinding rightBinding,
+            Table leftTable, Table rightTable, List<ResourceClass> classes)
+    {
+        // the classes are numbered alike on both sides
+        List<ResourceClass> ordered = classes.stream().sorted(Comparator.comparing(ResourceClass::toString)).toList();
+
+        List<List<Column>> left = ordered.stream().map(c -> toTableColumns(leftTable, leftBinding.getMapping(c)))
+                .toList();
+        List<List<Column>> right = ordered.stream().map(c -> toTableColumns(rightTable, rightBinding.getMapping(c)))
+                .toList();
+
+        List<SqlCode> conditions = new ArrayList<>();
+        conditions.add(SqlCode.of("(", getClassNumber(left), " = ", getClassNumber(right), ")"));
+
+        List<SqlType> types = ordered.get(0).getSqlTypes();
+
+        for(int i = 0; i < types.size(); i++)
+        {
+            int index = i;
+
+            Column leftKey = Column.coalesce(left.stream().map(c -> c.get(index)).collect(toSet()));
+            Column rightKey = Column.coalesce(right.stream().map(c -> c.get(index)).collect(toSet()));
+
+            conditions.add(types.get(i).equal(leftKey, rightKey));
+        }
+
+        return conditions.stream().collect(SqlCode.joining(" AND "));
+    }
+
+
+    /**
+     * SQL expression giving the number of the class that a variable has a value of, the classes being given by their
+     * columns in the order of their numbers (see {@link #generateKeyCondition}), or null when it has a value of none
+     * of them.
+     *
+     * @param classes the columns of each class, in the order of the numbers of the classes
+     * @return SQL expression giving the number of the class that the variable has a value of
+     */
+    private static SqlCode getClassNumber(List<List<Column>> classes)
+    {
+        return IntStream.range(0, classes.size())
+                .mapToObj(i -> SqlCode.of("WHEN ", classes.get(i).get(0), " IS NOT NULL THEN " + i))
+                .collect(SqlCode.joining(" ", "(CASE ", " END)"));
     }
 
 
